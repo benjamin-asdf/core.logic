@@ -3326,6 +3326,98 @@
     (coll? k) (every? ground-key? k)
     :else true))
 
+;; Large plain maps are looked up again and again, so what was found out
+;; about them is remembered for the last few, compared by identity and held
+;; weakly. It depends on the map's value only, never on a substitution.
+(def ^:private large-map 64)
+
+(def ^:private map-info-cache (atom []))
+
+(defn- map-info
+  "An atom holding what is known about the large map m, a map from
+   :ground-keys, :seen and :values to their results."
+  [m]
+  (or (some (fn [[^java.lang.ref.WeakReference r info]]
+              (when (identical? m (.get r)) info))
+            @map-info-cache)
+      (let [info (atom {})
+            live? (fn [[^java.lang.ref.WeakReference r]] (some? (.get r)))]
+        ;; what is known about maps already collected goes too
+        (swap! map-info-cache
+               #(into [[(java.lang.ref.WeakReference. m) info]]
+                      (take 15 (filter live? %))))
+        info)))
+
+(defn- map-info-get
+  "The result k about the large map m, computed by (f m) once."
+  [m k f]
+  (let [info (map-info m)
+        v (get @info k ::none)]
+    (if (identical? v ::none)
+      (let [v (f m)]
+        (swap! info assoc k v)
+        v)
+      v)))
+
+(defn- ground-keys?
+  "True if every key of the plain map m is ground as written, so that no
+   binding can make one key equal to another or to a ground key."
+  [m]
+  (let [check (fn [m]
+                (reduce-kv (fn [_ k _]
+                             (if (or (atomic-key? k) (ground-key? k))
+                               true
+                               (reduced false)))
+                           true m))]
+    (if (< (count m) large-map)
+      (check m)
+      (map-info-get m :ground-keys check))))
+
+(defn- plain-data?
+  "True if x is built only from vectors, lists, integers, strings,
+   keywords, symbols, booleans, characters and nil. Two such terms unify
+   exactly when they are equal, and equal ones hash alike."
+  [x]
+  (cond
+    (instance? Long x) true
+
+    (instance? clojure.lang.PersistentVector x)
+    (reduce (fn [_ e] (if (plain-data? e) true (reduced false))) true x)
+
+    (or (nil? x) (string? x) (keyword? x) (symbol? x) (char? x)
+        (instance? Boolean x) (instance? Integer x) (instance? Short x)
+        (instance? Byte x) (instance? clojure.lang.BigInt x))
+    true
+
+    (instance? clojure.lang.PersistentList x) (every? plain-data? x)
+    ;; the empty list's class isn't public
+    (identical? () x) true
+
+    :else false))
+
+(defn- value-index
+  "For the large map m whose values are all plain data: its entries in
+   (seq m) order, and a map from each value to the positions of its
+   entries, ascending. nil otherwise, and also the first time m is asked
+   about: building it costs more than one scan of m, so a map used once
+   doesn't pay for it."
+  [m]
+  (when (>= (count m) large-map)
+    (let [info (map-info m)]
+      (if-not (:seen @info)
+        (do (swap! info assoc :seen true) nil)
+        (map-info-get
+         m :values
+         (fn [m]
+           (let [es (vec m)]
+             (when (every? #(plain-data? (val %)) es)
+               {:entries es
+                :index (persistent!
+                        (reduce (fn [ix i]
+                                  (let [v (val (es i))]
+                                    (assoc! ix v (conj (get ix v []) i))))
+                                (transient {}) (range (count es))))}))))))))
+
 (defn- term-vars
   "The unbound vars in the terms ts."
   [s ts]
@@ -3425,7 +3517,12 @@
         (lvar? x) [(compress-map s x0 links (lmap* g x)) g [] x]
         (lmap? x) (when-let [g (add-ground g (.entries ^LMap x))]
                     (recur s (walk s (.rest ^LMap x)) g (inc links)))
-        (map? x) (if (every? atomic-key? (keys x))
+        ;; ground keys need no walking. Only for hash maps, whose copy
+        ;; rebuilt below would enumerate in the same order; checked first
+        ;; as it is remembered for large maps
+        (map? x) (if (or (and (instance? clojure.lang.PersistentHashMap x)
+                              (ground-keys? x))
+                         (every? atomic-key? (keys x)))
                    (when-let [g (add-ground g x)]
                      [(compress-map s x0 links g) g [] nil])
                    (let [es (map (fn [[k v]] [(walk* s k) v]) x)
@@ -3759,6 +3856,55 @@
       g)
     fail))
 
+(defn- incs
+  "The stream that takes j steps, then is (f)."
+  [j f]
+  (if (pos? j)
+    (-inc (incs (dec j) f))
+    (f)))
+
+(defn- or-goals-sparse
+  "or-goals of the alternatives xs, in which a number j stands for j
+   alternatives that fail. Gives the same stream as or-goals with each j
+   spelled out as j fail goals, without building them: within or-goals a
+   failing alternative only adds one step before the next one."
+  [xs]
+  (if-let [[x & more] (seq xs)]
+    (if (number? x)
+      (if more
+        (fn [a] (incs x #((or-goals-sparse more) a)))
+        ;; the last alternative adds no step of its own
+        (fn [a] (incs (dec x) (constantly nil))))
+      (if more
+        (fn [a] (-inc (mplus (bind a x) (fn [] (bind a (or-goals-sparse more))))))
+        x))
+    fail))
+
+(defn- fail-runs
+  "The goals gs, nil for one known to fail, with every run of such nils
+   replaced by its length, for or-goals-sparse."
+  [gs]
+  (lazy-seq
+   (when-let [gs (seq gs)]
+     (if (first gs)
+       (cons (first gs) (fail-runs (rest gs)))
+       (loop [j 0 gs gs]
+         (if (and gs (nil? (first gs)))
+           (recur (inc j) (next gs))
+           (cons j (fail-runs gs))))))))
+
+(defn- indexed-alternatives
+  "or-goals-sparse alternatives for the entries es, of which only those at
+   the ascending positions ps can succeed; (alt e) is the goal for entry e."
+  [es ps alt]
+  (loop [prev -1 ps (seq ps) acc []]
+    (let [p (if ps (first ps) (count es))
+          gap (- p prev 1)
+          acc (if (pos? gap) (conj acc gap) acc)]
+      (if ps
+        (recur p (next ps) (conj acc (alt (es p))))
+        acc))))
+
 ;; -----------------------------------------------------------------------------
 ;; Picking an entry
 
@@ -3843,13 +3989,30 @@
            s)
 
           :else
-          ((or-goals
+          ((or-goals-sparse
             (concat
-             ;; one of the known entries
-             (for [[ek ev] (concat (if (ground-key? k') [] g) n)]
-               (all (== k ek)
-                    (== x ev)
-                    (remainder ek)))
+             ;; one of the known entries. An entry whose value can't unify
+             ;; with x in s can't once k is bound either, so it is left
+             ;; out as failing, which keeps the stream as it was
+             (let [alt (fn [[ek ev]]
+                         (all (== k ek)
+                              (== x ev)
+                              (remainder ek)))
+                   x' (walk s x)
+                   ix (when-not (or (lvar? x') (ground-key? k'))
+                        (let [x' (walk* s x')]
+                          (when (plain-data? x')
+                            (when-let [ix (value-index g)]
+                              [ix x']))))]
+               (if-let [[{:keys [entries index]} x'] ix]
+                 ;; plain data unifies exactly when it is equal
+                 (concat (indexed-alternatives entries (get index x') alt)
+                         (fail-runs (for [[_ ev :as e] n]
+                                      (when (unify s x ev) (alt e)))))
+                 (fail-runs
+                  (for [[_ ev :as e] (concat (if (ground-key? k') [] g) n)]
+                    (when (or (lvar? x') (unify s x ev))
+                      (alt e))))))
              ;; or an entry of the unknown rest
              (when tail
                [(fresh [tail']
@@ -4056,9 +4219,10 @@
     (let [k' (walk* s k)
           m' (walk s m)]
       (cond
-        (and (map? m') (atomic-key? k') (contains? m' k'))
-        ;; the key itself is in the map, so no other key can be it
-        ((== v (get m' k')) s)
+        (and (map? m') (ground-key? k') (ground-keys? m'))
+        ;; all keys ground: a hash lookup decides it, as map-parts would
+        (when (contains? m' k')
+          ((== v (get m' k')) s))
 
         (and (vector? m') (index? k'))
         (when (< k' (count m'))

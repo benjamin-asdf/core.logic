@@ -945,3 +945,84 @@
       (dotimes [_ 1]
         (doall (take 1 (magic 4))))))
   )
+
+;; =============================================================================
+;; geto on large ground maps
+;;
+;; Maps of about 23k entries whose values are small grids (vectors of
+;; vectors of ints) and ints, as in an ARC-style search: an index from a
+;; vector of grids to a vector of symbols, looked up with a known key, and
+;; several state maps from symbols to grids, searched for the key that has
+;; a given value in all of them.
+
+(defn- rand-grid [^java.util.Random r]
+  (let [h (+ 2 (.nextInt r 4))
+        w (+ 2 (.nextInt r 4))]
+    (vec (repeatedly h (fn [] (vec (repeatedly w #(.nextInt r 10))))))))
+
+(defn geto-bench-data
+  "Synthetic data: :idx, a map from vectors of grids to vectors of
+   symbols, :states, 5 maps from the symbols k0 ... to grids or ints, and
+   :wants, the values the key :target has in each state, shared with a few
+   other keys."
+  ([] (geto-bench-data 23000))
+  ([n]
+   (let [r (java.util.Random. 42)
+         syms (mapv #(symbol (str "k" %)) (range n))
+         idx (into {} (map (fn [i]
+                             [(vec (repeatedly (inc (.nextInt r 3)) #(rand-grid r)))
+                              (vec (repeatedly (inc (.nextInt r 3)) #(syms (.nextInt r n))))])
+                           (range n)))
+         target (syms (quot n 2))
+         states (vec (for [_ (range 5)]
+                       (into {} (map (fn [s] [s (if (zero? (.nextInt r 4))
+                                                  (.nextInt r 10)
+                                                  (rand-grid r))])
+                                     syms))))
+         wants (mapv #(get % target) states)
+         ;; a few other keys share the target's values in every state
+         states (mapv (fn [m w] (reduce #(assoc %1 (syms %2) w) m [1 2 3]))
+                      states wants)]
+     {:idx idx :want (first (keys idx)) :missing [[[99]]]
+      :states states :wants wants :target target})))
+
+(defn- bench-ms
+  "Median wall time of (f) in ms, after warming up."
+  [f]
+  (dotimes [_ 20] (f))
+  (let [ts (sort (for [_ (range 50)]
+                   (let [t (System/nanoTime)]
+                     (f)
+                     (/ (- (System/nanoTime) t) 1e6))))]
+    (nth ts (quot (count ts) 2))))
+
+(defn geto-bench
+  "Prints the median time of the large-map geto queries."
+  ([] (geto-bench (geto-bench-data)))
+  ([{:keys [idx want missing states wants]}]
+   (let [search #(doall (run* [k] (everyg (fn [[s v]] (geto s k v))
+                                          (map vector %1 %2))))
+         ;; maps not seen before: assoc gives a new map cheaply
+         n (atom 0)
+         fresh-states #(let [i (swap! n inc)]
+                         (mapv (fn [m] (assoc m (symbol (str "fresh" i)) nil)) states))
+         cases
+         [["ground key, ground map, hit"
+           #(doall (run* [k] (fresh [ks] (geto idx want ks) (membero k ks))))]
+          ["ground key, ground map, hit, geto only"
+           #(doall (run* [ks] (geto idx want ks)))]
+          ["ground key, ground map, miss"
+           #(doall (run* [ks] (geto idx missing ks)))]
+          ["unknown key, 5 ground maps, ground values"
+           #(search states wants)]
+          ["unknown key, 1 ground map, ground value"
+           #(doall (run* [k] (geto (first states) k (first wants))))]
+          ["same, 5 maps used for the first time"
+           #(search (fresh-states) wants)]
+          ["same, 5 new maps, first and second use"
+           #(let [ss (fresh-states)] (search ss wants) (search ss wants))]]]
+     (doseq [[label f] cases]
+       (println (format "%-45s %10.4f ms  %s" label (bench-ms f) (pr-str (f))))))))
+
+(comment
+  (geto-bench))

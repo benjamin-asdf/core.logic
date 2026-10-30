@@ -3902,6 +3902,91 @@
     (is (= (first answers) [:a 1]))))
 
 ;; -----------------------------------------------------------------------------
+;; geto on large ground maps: the fast paths answer as the general one does
+
+(def ^:private big-grid-map
+  ;; vector keys and grid or int values, large enough for what is
+  ;; remembered about large maps
+  (into {} (for [i (range 200)]
+             [[[i (mod i 7)]] (if (even? i) [[(mod i 5) 1] [2 3]] (mod i 3))])))
+
+(defn- geto-reference
+  "geto on a closed plain map as it was before the fast paths: one
+   alternative per entry."
+  [m k v]
+  (@#'clojure.core.logic/or-goals
+   (for [[ek ev] m] (all (== k ek) (== v ev)))))
+
+(defn- forevero [q]
+  (conde [(== q :again)] [(forevero q)]))
+
+(deftest test-geto-large-map-ground-key
+  (is (= (run* [v] (geto big-grid-map [[3 3]] v)) '(0)))
+  (is (= (run* [v] (geto big-grid-map [[4 4]] v)) '([[4 1] [2 3]])))
+  ;; missing key
+  (is (= (run* [v] (geto big-grid-map [[3 4]] v)) '()))
+  (is (= (run* [v] (geto (zipmap (map #(symbol (str "k" %)) (range 100)) (range)) 'nope v))
+         '()))
+  ;; map bound later
+  (is (= (run* [v] (fresh [m] (geto m [[3 3]] v) (== m big-grid-map))) '(0)))
+  ;; values not ground
+  (is (= (run* [y] (fresh [m]
+                          (== m (assoc big-grid-map [[3 3]] [[y 1]]))
+                          (geto m [[3 3]] [[5 1]])))
+         '(5))))
+
+(deftest test-geto-map-with-var-keys
+  ;; a key bound to an equal key leaves no map, whichever key is asked for
+  (is (= (run* [q] (fresh [x] (== x :a) (geto {x 1 :a 2} :a q))) '()))
+  (is (= (run* [q] (fresh [x] (== x :a) (geto {x 1 :a 2} :b q))) '()))
+  (is (= (run* [q x] (geto {x 1 :a 2} :a q) (== x :a)) '()))
+  (is (= (run* [q x] (geto {x 1 :a 2} :a q) (== x :b)) '([2 :b])))
+  (is (= (run* [q] (fresh [x]
+                          (== x [[3 3]])
+                          (geto (assoc big-grid-map x :dup) [[3 3]] q)))
+         '()))
+  (is (= (run* [q] (fresh [x]
+                          (== x [[1000]])
+                          (geto (assoc big-grid-map x 7) [[1000]] q)))
+         '(7))))
+
+(deftest test-geto-large-map-same-stream
+  ;; entries that can't match are skipped without changing how the answers
+  ;; interleave with another branch; the first use scans, later ones use
+  ;; an index of the values
+  (doseq [v [[[0 1] [2 3]] 2 [[0 (lvar 'z)] [2 3]]]]
+    (let [q (fn [g] (run 60 [k] (conde [(g big-grid-map k v)] [(forevero k)])))]
+      (dotimes [_ 3]
+        (is (= (q geto-reference) (q geto))))))
+  ;; a value with a var in the map
+  (let [q (fn [g] (run 60 [k y]
+                       (conde [(g (assoc big-grid-map [[999]] [[0 y] [2 3]])
+                                  k [[0 1] [2 3]])]
+                              [(forevero k)])))]
+    (is (= (q geto-reference) (q geto))))
+  (is (some #{[[[999]] 1]}
+            (run* [k y] (geto (assoc big-grid-map [[999]] [[0 y] [2 3]])
+                              k [[0 1] [2 3]]))))
+  ;; a sorted map with keys that are collections enumerates in the order
+  ;; of the hash map its keys are walked into, as before
+  (let [sm (into (sorted-map) big-grid-map)]
+    (is (= (run* [k v] (geto-reference (into {} sm) k v))
+           (run* [k v] (geto sm k v))))))
+
+(deftest test-geto-large-open-map
+  (is (= (run* [v] (fresh [m r] (lmapo m big-grid-map r) (geto m [[3 3]] v)))
+         '(0)))
+  ;; a missing key goes into the rest
+  (is (= (ffirst (run* [r] (fresh [m] (lmapo m big-grid-map r) (geto m [[3 4]] 5))))
+         (lm {[[3 4]] 5} '_0)))
+  ;; the 20 matching known entries, then one waiting on the rest
+  (let [v [[0 1] [2 3]]
+        answers (run* [k] (fresh [m r] (lmapo m big-grid-map r) (geto m k v)))]
+    (is (= 21 (count answers)))
+    (is (= (set (take 20 answers))
+           (set (run* [k] (geto-reference big-grid-map k v)))))))
+
+;; -----------------------------------------------------------------------------
 ;; assoco
 
 (deftest test-assoco-forward
