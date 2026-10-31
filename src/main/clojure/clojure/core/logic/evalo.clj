@@ -141,32 +141,45 @@
 (declare eval-expo)
 
 ;; A guide may change the order in which eval-expo and primo try their
-;; clauses, never which clauses they try: the answers stay the same, only
-;; which come first changes.
+;; clauses, and how long each waits, never which clauses they try: the
+;; answers stay the same, only which come first changes.
 (defonce ^:private guide (atom nil))
 
 (defn set-guide!
   "Order the clauses of the interpreter by (f point s ctx tags), which
    returns the clause tags in the order to try them. point is :expr, with
    ctx {:expr :env :val}, or :prim, with ctx {:p :args :val}; s is the
-   substitution, to walk ctx with. f must return every tag exactly once.
-   nil restores source order."
+   substitution, to walk ctx with. f must return every tag exactly once,
+   either as the tag or as [tag n]: a clause with n > 0 waits n steps of the
+   interleaving before it starts (it is deferred, never dropped). nil
+   restores source order."
   [f]
   (reset! guide f))
 
+(defn- deferred
+  "goal, started only after n steps of the search have gone to the other
+   clauses."
+  [n goal]
+  (if (pos? n)
+    (fn [a] (fn [] ((deferred (dec n) goal) a)))
+    goal))
+
 (defn- guided
   "The disjunction of the [tag goal] clauses, as conde, in source order or
-   in the order the guide gives."
+   in the order (and with the deferrals) the guide gives."
   [point ctx clauses]
   (fn [a]
     (let [f @guide
           goals (if f
                   (let [tags (mapv first clauses)
-                        order (f point a ctx tags)]
-                    (when-not (and (= (count order) (count tags)) (= (set order) (set tags)))
+                        order (f point a ctx tags)
+                        entries (mapv #(if (vector? %) % [% 0]) order)
+                        order-tags (mapv first entries)]
+                    (when-not (and (= (count order-tags) (count tags)) (= (set order-tags) (set tags)))
                       (throw (ex-info "evalo guide must return every clause tag once"
                                       {:tags tags :order order})))
-                    (map (into {} clauses) order))
+                    (let [m (into {} clauses)]
+                      (map (fn [[t n]] (deferred n (m t))) entries)))
                   (map second clauses))]
       ((or* goals) a))))
 
