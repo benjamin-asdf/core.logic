@@ -2,7 +2,8 @@
 
 *Part of my core.logic fork. [Overview](../README.md)*
 
-Two larger items are parked here. Both need design decisions before any code.
+Two larger items are parked here, both needing design decisions before any
+code, and some smaller ones at the end.
 
 ## ClojureScript port
 
@@ -87,3 +88,17 @@ sorts ([part 5](blog/05-literature-and-parity.md)).
 - **Protocol dispatch.** A goal that waits for the type and then runs that
   type's implementation, or enumerates the types implementing a protocol.
   This is type-class resolution by search, a research project in itself.
+
+## Smaller items
+
+**`sorto` on sets.** `sorto` and `sort-byo` take lists and vectors. Clojure's
+`sort` also takes a set; relationally that needs the open-set machinery (an
+input set with unknown elements) and a rule for ties between elements that
+compare equal without being `=`, whose order in a set is its hash order.
+
+**Pending comparisons are checked one pair at a time.** When elements of
+`sorto` are unknown, each adjacent pair waits as `(compare< a b)` or
+`(compare<= a b)`. Pairs are not checked against each other, so a chain that
+no values can satisfy (one end a number, the other a keyword) is only found
+when the elements are bound. With both sides open, `run*` then keeps
+listing longer answers instead of failing.

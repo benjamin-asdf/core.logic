@@ -4494,6 +4494,125 @@
   (is (= (run* [s e] (subveco [1 2 3] s e [2 3])) '([1 3]))))
 
 ;; -----------------------------------------------------------------------------
+;; sorto and sort-byo
+
+(defn- distinct-perms
+  "The distinct permutations of the sequence xs."
+  [xs]
+  (if (empty? xs)
+    [[]]
+    (distinct (for [i (range (count xs))
+                    p (distinct-perms (concat (take i xs) (drop (inc i) xs)))]
+                (vec (cons (nth xs i) p))))))
+
+(deftest test-sorto-forward
+  (is (= (run* [q] (sorto [3 1 2] q)) '([1 2 3])))
+  (is (= (run* [q] (sorto [] q)) '([])))
+  (is (= (run* [q] (sorto [2 1 2 1] q)) '([1 1 2 2])))
+  (is (= (run* [q] (sorto [[2 1] [1 5]] q)) '([[1 5] [2 1]])))
+  ;; a list gives a list, a vector a vector
+  (is (seq? (first (run* [q] (sorto '(3 1 2) q)))))
+  (is (vector? (first (run* [q] (sorto [3 1 2] q)))))
+  (is (= (run* [q] (sorto [3 1 2] [1 2 3]) (== q :ok)) '(:ok)))
+  (is (= (run* [q] (sorto [3 1 2] [1 3 2])) '()))
+  (let [xs (shuffle (range 500))]
+    (is (= (run* [q] (sorto xs q)) [(sort xs)]))))
+
+(deftest test-sorto-comparator
+  (is (= (run* [q] (sorto > [1 3 2] q)) '([3 2 1])))
+  (is (= (run* [q] (sorto > q [3 2 1])) (distinct-perms [3 2 1])))
+  (is (= (run* [q] (sorto > q [1 2])) '())))
+
+(deftest test-sorto-backward
+  (is (= (run* [q] (sorto q [1 2 3]))
+         '([1 2 3] [1 3 2] [2 1 3] [2 3 1] [3 1 2] [3 2 1])))
+  ;; each distinct input once, also with duplicates
+  (is (= (run* [q] (sorto q [1 1 2])) '([1 1 2] [1 2 1] [2 1 1])))
+  (doseq [out [[1 2 3 4] [1 1 2 2] [1 1 1 1 2 3] [5 5 5]]]
+    (let [qs (run* [q] (sorto q out))]
+      (is (= (set qs) (set (distinct-perms out))))
+      (is (= (count qs) (count (distinct-perms out))))))
+  (is (= (count (run* [q] (sorto q [1 2 3 4 5 6 7]))) 5040))
+  ;; an out that is not sorted, or can't be, has no input
+  (is (= (run* [q] (sorto q [2 1])) '()))
+  (is (= (run* [q] (sorto q [1 :a])) '()))
+  ;; lists too
+  (is (= (run* [q] (sorto q '(2 1))) '()))
+  (is (= (set (run* [q] (sorto q '(1 2)))) #{'(1 2) '(2 1)})))
+
+(deftest test-sorto-stable
+  ;; 1 and 1.0 compare equal but are not =: sort keeps their order
+  (is (= (run* [q] (sorto [1.0 1] q)) '([1.0 1])))
+  (is (= (run* [q] (sorto q [1 1.0])) '([1 1.0])))
+  (is (= (run* [q] (sorto q [1.0 1])) '([1.0 1]))))
+
+(deftest test-sorto-partial
+  (is (= (run* [x y] (sorto [x 2 3] [1 y 3])) '([1 2])))
+  (is (= (run* [x y] (sorto [3 x] [y 4])) '([4 3])))
+  (is (= (run* [q r] (fresh [x] (== q [x 2 x]) (sorto q r) (== r [1 1 2])))
+         '([[1 2 1] [1 1 2]])))
+  (is (= (run* [a q] (counto a 2) (sorto a q) (== q [1 2]))
+         '([[1 2] [1 2]] [[2 1] [1 2]])))
+  ;; an open list or vector gets the other side's length
+  (is (= (run* [q] (fresh [t] (== q (lcons 1 t)) (sorto q [1 2]))) '((1 2))))
+  (is (= (run* [q] (fresh [m] (== q (lv [3] m [])) (sorto q [1 2 3])))
+         '([3 1 2] [3 2 1])))
+  (is (= (run* [x] (sorto (llist 1 2 x) [1])) '()))
+  (is (= (run* [q] (sorto [1 2] [q q])) '())))
+
+(deftest test-sorto-unbound-elements
+  ;; elements that can't be compared yet wait, and the answers show it
+  (is (= (run* [x q] (sorto [x 1] q))
+         '(([_0 [_0 1]] :- (clojure.core.logic/compare<= _0 1))
+           ([_0 [1 _0]] :- (clojure.core.logic/compare< 1 _0)))))
+  (is (= (run* [x q] (sorto [x 1] q) (== x 0)) '([0 [0 1]])))
+  (is (= (run* [x q] (sorto [x 1] q) (== x 1)) '([1 [1 1]])))
+  (is (= (run* [x q] (sorto [x 1] q) (== x :a)) '()))
+  (is (= (run* [x q] (== x 2) (sorto [x 1] q)) '([2 [1 2]])))
+  ;; FD vars wait for labeling
+  (is (= (set (run* [q] (fresh [x] (fd/in x (fd/interval 1 3)) (sorto [2 x] q))))
+         #{[1 2] [2 2] [2 3]})))
+
+(deftest test-sorto-fails
+  (is (= (run* [q] (sorto [1 :a] q)) '()))
+  (is (= (run* [q] (sorto ['(1) '(2)] q)) '()))
+  (is (= (run* [q] (sorto 5 q)) '()))
+  (is (= (run* [q] (sorto {:a 1} q)) '()))
+  (is (= (run* [q] (sorto [1 2] [1])) '()))
+  (is (= (run* [a b] (sorto a [3 1]) (== a b)) '())))
+
+(deftest test-sorto-open
+  ;; nothing known: run* waits, run n lists the shortest
+  (is (= (run* [q] (sorto q q)) '((_0 :- (clojure.core.logic/sorto _0 _0)))))
+  (is (= (run 3 [a b] (sorto a b))
+         '([[] []] [[_0] [_0]] ([[_0 _1] [_0 _1]] :- (clojure.core.logic/compare<= _0 _1))))))
+
+(deftest test-sort-byo
+  (let [size #(geto %1 :size %2)]
+    (is (= (run* [q] (sort-byo size [{:size 2 :c :r} {:size 1 :c :b}] q))
+           '([{:size 1 :c :b} {:size 2 :c :r}])))
+    (is (= (run* [q] (sort-byo size q [{:size 1 :c :b} {:size 2 :c :r}]))
+           '([{:size 1 :c :b} {:size 2 :c :r}] [{:size 2 :c :r} {:size 1 :c :b}])))
+    ;; equal keys keep their order
+    (is (= (run* [q] (sort-byo size q [{:size 1 :c :b} {:size 1 :c :r}]))
+           '([{:size 1 :c :b} {:size 1 :c :r}])))
+    (is (= (run* [q] (sort-byo size [{:size 1 :c :r} {:size 1 :c :b}] q))
+           '([{:size 1 :c :r} {:size 1 :c :b}])))
+    ;; only the keys need to be known
+    (is (= (run* [q c] (sort-byo size [{:size 2 :c c} {:size 1 :c :b}] q))
+           '([[{:size 1 :c :b} {:size 2 :c _0}] _0])))
+    (is (= (count (run* [q] (sort-byo size q (mapv (fn [i] {:size i}) (range 6))))) 720))
+    (is (= (run* [q] (sort-byo size > [{:size 1} {:size 3} {:size 2}] q))
+           '([{:size 3} {:size 2} {:size 1}])))
+    (is (= (run* [q] (sort-byo size q [{:size 2} {:size 1 :c :b}])) '())))
+  (let [rank (fn [x k] (conde [(== x :a) (== k 2)] [(== x :b) (== k 1)]))]
+    (is (= (run* [q] (sort-byo rank [:a :b] q)) '([:b :a])))
+    (is (= (run* [q] (sort-byo rank q [:b :a])) '([:b :a] [:a :b])))
+    (is (= (run* [q] (sort-byo rank q [:a :b])) '())))
+  (is (= (run* [q] (sort-byo (fn [x k] fail) [1] q)) '()))
+  (is (= (run* [q] (sort-byo (fn [x k] fail) [] q)) '([]))))
+
+;; -----------------------------------------------------------------------------
 ;; geto and assoco on vectors
 
 (deftest test-geto-vector

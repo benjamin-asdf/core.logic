@@ -5345,6 +5345,161 @@
          (counto pre start)
          (counto upto end)))
 
+;; -----------------------------------------------------------------------------
+;; Sorting
+;;
+;; (sort-byo keyo cmp in out) is out = (sort-by f cmp in) where (keyo x k)
+;; is k = (f x). The search is over which position of in each position of
+;; out comes from. Clojure's sort is stable, so out position j may follow
+;; out position j-1 only if its key is greater, or equal and it came later
+;; in in. That makes the answers distinct: a given out has one stable order
+;; it can come from, and duplicates in out give each distinct in once.
+;; Keys are compared once both are ground; until then the comparison waits.
+
+(defn- sort-cmp
+  "(.compare cmp a b), or nil if cmp can't compare a and b."
+  [^java.util.Comparator cmp a b]
+  (try
+    (.compare cmp a b)
+    (catch ClassCastException _ nil)))
+
+(defn- sort-ordero
+  "A goal that key ka may sort right before key kb: ka is less than kb, or
+   equal to it if tie? (the element of kb came later in the input). Waits
+   until both are ground."
+  [cmp ka kb tie?]
+  (fn [s]
+    (let [a (walk* s ka)
+          b (walk* s kb)]
+      (if (and (ground-key? a) (ground-key? b))
+        (when-let [c (sort-cmp cmp a b)]
+          (when (or (neg? c) (and tie? (zero? c)))
+            s))
+        ((lmap-suspend (if tie? `compare<= `compare<) [ka kb]
+                       #(sort-ordero cmp ka kb tie?) [ka kb])
+         s)))))
+
+(defn- sort-order
+  "The positions of the ground keys ks in stable sorted order, or nil if cmp
+   can't compare them."
+  [cmp ks]
+  (try
+    (vec (sort-by ks cmp (range (count ks))))
+    (catch ClassCastException _ nil)))
+
+(defn- sort-searcho
+  "A goal choosing, for each position of outs from j on, the position of
+   ins it comes from, among those not used yet. prev is the position chosen
+   for j-1."
+  [cmp ins ks outs j prev used]
+  (if (clojure.core/== j (count outs))
+    succeed
+    (or-goals
+     (for [i (range (count ins))
+           :when (not (contains? used i))]
+       (all
+        (== (outs j) (ins i))
+        (if prev (sort-ordero cmp (ks prev) (ks i) (< prev i)) succeed)
+        (sort-searcho cmp ins ks outs (inc j) i (conj used i)))))))
+
+(defn- sort-stepo
+  "out elements outs are the in elements ins sorted stably by their keys
+   ks: computed if the keys are all ground, else searched."
+  [cmp ins ks outs]
+  (fn [s]
+    (let [kw (mapv #(walk* s %) ks)]
+      (if (every? ground-key? kw)
+        (when-let [order (sort-order cmp kw)]
+          ((== outs (mapv ins order)) s))
+        ((sort-searcho cmp ins ks outs 0 nil #{}) s)))))
+
+(defn- sort-closedo
+  "sort-stepo on in elements ins and out elements outs of the same length,
+   committing where there is one way, pending as ambiguous otherwise."
+  [rel args cmp ins ks outs]
+  (fn [s]
+    (let [retry #(sort-stepo cmp ins ks outs)
+          answers (lmap-solve s retry)]
+      (case (count answers)
+        0 nil
+        1 (first answers)
+        (lmap-pend s rel args retry [ins ks outs] true)))))
+
+(defn- sort-skeleton
+  "n fresh vars as a sequence to unify with x: a list if x is or must be
+   one, a vector if it is or must be one, else the kind of other."
+  [s x other n]
+  (let [vs (vec (repeatedly n lvar))]
+    (case (or (conj-kind s x) (conj-kind s other))
+      :list (apply list vs)
+      vs)))
+
+(defn- sort-relo
+  [rel args keyo cmp in out]
+  (fn [s]
+    (let [pi (seq-parts s in)
+          po (seq-parts s out)]
+      (when (and pi po)
+        (let [[fi mi] pi
+              [fo mo] po
+              again #(sort-relo rel args keyo cmp in out)]
+          (cond
+            (and (nil? mi) (nil? mo))
+            (when (clojure.core/== (count fi) (count fo))
+              (let [ks (if keyo (vec (repeatedly (count fi) lvar)) fi)]
+                ((all
+                  (if keyo
+                    (everyg #(keyo (fi %) (ks %)) (range (count fi)))
+                    succeed)
+                  (sort-closedo rel args cmp fi ks fo))
+                 s)))
+
+            (nil? mi) ((all (== out (sort-skeleton s out in (count fi))) (again)) s)
+            (nil? mo) ((all (== in (sort-skeleton s in out (count fo))) (again)) s)
+
+            ;; both open: same length, wait until one is closed
+            :else
+            ((all
+              (fn [s]
+                (when-let [[s li] (seq-len s in)]
+                  (when-let [[s lo] (seq-len s out)]
+                    ((len=g li lo) s))))
+              (lmap-suspend rel args again [mi mo]))
+             s)))))))
+
+(defn sort-byo
+  "A relation where out is (sort-by f cmp in) for a list or vector in, and
+   keyo the relation (keyo x k) where k is (f x). cmp is a Clojure
+   comparator, compare by default.
+
+   Works in every direction: with in known, out is computed; with out
+   known, in is each of its orders that a stable sort maps to out. The sort
+   is stable, as Clojure's: elements with equal keys keep their order, so
+   each in is given once, even if out has duplicates. Keys are compared once
+   they are ground, so only the keys need to be known, not the elements:
+   (sort-byo #(geto %1 :size %2) in out) works on maps with other unknown
+   entries. Until both keys are ground a comparison waits, and answers can
+   show it as (compare< a b) or (compare<= a b), where a and b are keys.
+   Keys that cmp can't compare (it throws a ClassCastException) fail, as
+   there is no sorted order of them. If neither in nor out has a known
+   length, it waits too.
+
+   keyo is run on the elements of in, also before they are known, so it
+   should answer or wait there, as the relations of this namespace do. It
+   should be a function: the key of an element is chosen once."
+  ([keyo in out] (sort-byo keyo compare in out))
+  ([keyo cmp in out]
+   (sort-relo `sort-byo [in out] keyo cmp in out)))
+
+(defn sorto
+  "A relation where out is (sort cmp in) for a list or vector in. cmp is a
+   Clojure comparator, compare by default. Works in every direction; out
+   known enumerates each distinct in once. See sort-byo, of which this is
+   the case where an element is its own key."
+  ([in out] (sorto compare in out))
+  ([cmp in out]
+   (sort-relo `sorto [in out] nil cmp in out)))
+
 (defn- seq-assoco
   "assoco on sequences: replaces the element at index i, or adds x at the
    back if i is the length of m."

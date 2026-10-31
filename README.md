@@ -76,6 +76,7 @@ lengths can't match fail at once:
 | `(peeko c x)` / `(popo c out)` | `(peek c)` / `(pop c)` |
 | `(concato a b out)` | `out` is `a`'s elements, then `b`'s |
 | `(subveco v start end out)` | `out` is `(subvec v start end)` |
+| `(sorto in out)` / `(sort-byo keyo in out)` | `out` is `(sort in)` / `(sort-by f in)`, `(keyo x k)` meaning `k` is `(f x)`; stable, each distinct `in` once when run backwards; optional comparator before `in` |
 | `geto`, `assoco` | also on vectors, with an index as key, like `get` and `assoc` |
 
 Vectors keep unifying with lists, as they are `=` in Clojure. See
