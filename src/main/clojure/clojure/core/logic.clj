@@ -5434,6 +5434,15 @@
       :list (apply list vs)
       vs)))
 
+(defn- ground-sorted?
+  "True if the ground elements among xs, walked in s, are in cmp order, ties
+   allowed, and cmp can compare them. The unknown ones in between can't
+   change that: sorted output has them between their neighbours."
+  [s cmp xs]
+  (let [gs (filter ground-key? (map #(walk* s %) xs))]
+    (every? (fn [[a b]] (let [c (sort-cmp cmp a b)] (and c (not (pos? c)))))
+            (map vector gs (rest gs)))))
+
 (defn- sort-relo
   [rel args keyo cmp in out]
   (fn [s]
@@ -5441,9 +5450,14 @@
           po (seq-parts s out)]
       (when (and pi po)
         (let [[fi mi] pi
-              [fo mo] po
+              [fo mo bo] po
               again #(sort-relo rel args keyo cmp in out)]
           (cond
+            ;; known elements of out are all positions' elements, in order,
+            ;; so values that no sort puts in this order fail now, whatever
+            ;; the unknown middle is
+            (and (nil? keyo) (not (ground-sorted? s cmp (concat fo bo)))) nil
+
             (and (nil? mi) (nil? mo))
             (when (clojure.core/== (count fi) (count fo))
               (let [ks (if keyo (vec (repeatedly (count fi) lvar)) fi)]

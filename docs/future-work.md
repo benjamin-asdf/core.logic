@@ -98,7 +98,7 @@ compare equal without being `=`, whose order in a set is its hash order.
 
 **Pending comparisons are checked one pair at a time.** When elements of
 `sorto` are unknown, each adjacent pair waits as `(compare< a b)` or
-`(compare<= a b)`. Pairs are not checked against each other, so a chain that
-no values can satisfy (one end a number, the other a keyword) is only found
-when the elements are bound. With both sides open, `run*` then keeps
-listing longer answers instead of failing.
+`(compare<= a b)`. The known elements of an open output are checked against
+each other at once, so `(sorto q (lv [1] m [:a]))` fails. What stays open: a
+chain through unknown elements (`a < x`, `x < b` with `a`, `b` incomparable)
+is found only when `x` is bound, and `sort-byo` keys are not checked early.

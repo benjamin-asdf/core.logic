@@ -4587,6 +4587,19 @@
   (is (= (run 3 [a b] (sorto a b))
          '([[] []] [[_0] [_0]] ([[_0 _1] [_0 _1]] :- (clojure.core.logic/compare<= _0 _1))))))
 
+(deftest test-sorto-known-ends-of-open-out
+  ;; the known elements of an open out must already be in order
+  (is (= (run 3 [q] (fresh [m] (sorto q (lv [1] m [:a])))) '()))
+  (is (= (run 3 [q] (fresh [m] (sorto q (lv [2] m [1])))) '()))
+  (is (= (run 3 [q] (fresh [m] (sorto q (lv [1 2] m [1])))) '()))
+  (is (= (run 3 [q] (fresh [m t] (sorto q (lcons 1 (lcons :a t))))) '()))
+  (is (= (run 3 [q] (fresh [m] (sorto > q (lv [1] m [2])))) '()))
+  ;; ties and unknown elements in between stay possible
+  (is (= (run 2 [q] (fresh [m] (sorto q (lv [1] m [1]))))
+         '([1 1] ([1 _0 1] :- (clojure.core.logic/compare<= _0 1)
+                  (clojure.core.logic/compare<= 1 _0)))))
+  (is (= (run* [q] (fresh [x] (sorto [1 2] (lv [1] x [])) (== q x))) '[[2]])))
+
 (deftest test-sort-byo
   (let [size #(geto %1 :size %2)]
     (is (= (run* [q] (sort-byo size [{:size 2 :c :r} {:size 1 :c :b}] q))
