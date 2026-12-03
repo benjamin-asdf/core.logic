@@ -165,9 +165,8 @@
    be integers given in sorted order. domains may be more efficient 
    than intervals when only a few values are possible."
   [& args]
-  (let [args (remove neg? args)]
-    (when (seq args)
-      (sorted-set->domain (into (sorted-set) args)))))
+  (when (seq args)
+    (sorted-set->domain (into (sorted-set) args))))
 
 (defmethod print-method FiniteDomain [x ^Writer writer]
   (.write writer (str "<domain:" (string/join " " (seq (:s x))) ">")))
@@ -373,11 +372,11 @@
    is large."
   ([ub] (interval 0 ub))
   ([lb ub]
-   (let [lb (if (neg? lb) 0 lb)
-         ub (if (neg? ub) 0 ub)]
-     (cond
-      (zero? (core/- ub lb)) ub
-      :else (IntervalFD. lb ub)))))
+   ;; signed: bounds are taken as given; lb > ub is the empty domain
+   (cond
+    (core/> lb ub) nil
+    (core/= lb ub) ub
+    :else (IntervalFD. lb ub))))
 
 (defn intersection* [is js]
   (loop [is (seq (-intervals is)) js (seq (-intervals js)) r []]
@@ -588,10 +587,10 @@
   ([i0] i0)
   ([i0 i1]
      (let [is [i0 i1]]
-       (MultiIntervalFD. (max 0 (reduce min (map -lb is))) (max 0 (reduce max (map -ub is))) is)))
+       (MultiIntervalFD. (reduce min (map -lb is)) (reduce max (map -ub is)) is)))
   ([i0 i1 & ir]
      (let [is (into [] (concat (list i0 i1) ir))]
-       (MultiIntervalFD. (max 0 (reduce min (map -lb is))) (max 0 (reduce max (map -ub is))) is))))
+       (MultiIntervalFD. (reduce min (map -lb is)) (reduce max (map -ub is)) is))))
 
 (defmethod print-method MultiIntervalFD [x ^Writer writer]
   (.write writer (str "<intervals:" (apply pr-str (:is x)) ">")))
@@ -923,68 +922,118 @@
 ;; TODO NOW: we run into trouble with division this is why
 ;; simplefd in bench.clj needs map-sum when it should not
 
+;; Signed interval arithmetic for *c. Bounds may leave the long range while
+;; multiplying, so products and quotients are exact (*', ratios) and come back
+;; as longs where they fit.
+
+(defn- exact->int [x]
+  (if (and (instance? clojure.lang.BigInt x)
+           (core/<= Long/MIN_VALUE x Long/MAX_VALUE))
+    (long x)
+    x))
+
+(defn- rfloor [r]
+  (if (ratio? r)
+    (let [n (numerator r) d (denominator r) q (core/quot n d)]
+      (exact->int (if (neg? n) (dec q) q)))
+    r))
+
+(defn- rceil [r]
+  (if (ratio? r)
+    (let [n (numerator r) d (denominator r) q (core/quot n d)]
+      (exact->int (if (pos? n) (inc q) q)))
+    r))
+
+(defn- mul-bounds
+  "[min max] of u*v for u in [ul, uh], v in [vl, vh]."
+  [ul uh vl vh]
+  (let [ps [(*' ul vl) (*' ul vh) (*' uh vl) (*' uh vh)]]
+    [(exact->int (reduce min ps)) (exact->int (reduce max ps))]))
+
+(defn- div-bounds
+  "Bounds on u with u*v = w for some v in [vl, vh], w in [wl, wh]:
+  ::any when v = 0 = w is possible (u is then free), nil when no u exists,
+  else [lo hi]. Each sign part of v is divided apart: there w/v is monotone,
+  so the corner quotients bound it."
+  [wl wh vl vh]
+  (if (and (core/<= vl 0 vh) (core/<= wl 0 wh))
+    ::any
+    (let [parts (cond-> []
+                  (core/<= vl -1) (conj [vl (min vh -1)])
+                  (core/>= vh 1) (conj [(max vl 1) vh]))
+          longs? (every? #(instance? Long %) [wl wh vl vh])
+          bs (keep (fn [[pl ph]]
+                     (let [[lo hi]
+                           (if longs?
+                             ;; ceil/floor are monotone: min of the ceilings
+                             ;; is the ceiling of the min quotient
+                             (let [wl (long wl) wh (long wh) pl (long pl) ph (long ph)
+                                   fl (fn [^long a ^long b] (Math/floorDiv a b))
+                                   cl (fn [^long a ^long b] (core/- (Math/floorDiv (core/- a) b)))]
+                               [(min (cl wl pl) (cl wl ph) (cl wh pl) (cl wh ph))
+                                (max (fl wl pl) (fl wl ph) (fl wh pl) (fl wh ph))])
+                             (let [qs [(/ wl pl) (/ wl ph) (/ wh pl) (/ wh ph)]]
+                               [(rceil (reduce min qs)) (rfloor (reduce max qs))]))]
+                       (when (core/<= lo hi) [lo hi])))
+                   parts)]
+      (when (seq bs)
+        [(reduce min (map first bs)) (reduce max (map second bs))]))))
+
+(defn- narrow
+  "A var's new domain: its domain d (nil if it has none) cut by the bounds
+  b (nil: no information). ::empty when nothing is left."
+  [d b]
+  (cond
+    (nil? b) d
+    :else (let [i (interval (first b) (second b))
+                n (when i (if d (-intersection i d) i))]
+            (or n ::empty))))
+
 (defn *c [u v w]
-  (letfn [(safe-div [n c a t]
-            (if (zero? n)
-              c
-              (let [q (core/quot a n)]
-                (case t
-                  :lower (if (pos? (rem a n))
-                           (inc q)
-                           q)
-                  :upper q))))]
-   (reify
-     IEnforceableConstraint
-     IConstraintStep
-     (-step [this s]
-       (let-dom s [u du v dv w dw]
-         (reify
-           clojure.lang.IFn
-           (invoke [_ s]
-             (let [[wmin wmax] (if dw
-                                 (bounds dw)
-                                 [(core/* (-lb du) (-lb dv)) (core/* (-ub du) (-ub dv))])
-                   [umin umax] (if du
-                                 (bounds du)
-                                 [(safe-div (-ub dv) (-lb dw) (-lb dw) :lower)
-                                  (safe-div (-lb dv) (-lb dw) (-ub dw) :upper)])
-                   [vmin vmax] (if dv
-                                 (bounds dv)
-                                 [(safe-div (-ub du) (-lb dw) (-lb dw) :lower)
-                                  (safe-div (-lb du) (-lb dw) (-ub dw) :upper)])
-                   wi (interval (core/* umin vmin) (core/* umax vmax))
-                   ui (interval (safe-div vmax umin wmin :lower)
-                                (safe-div vmin umax wmax :upper))
-                   vi (interval (safe-div umax vmin wmin :lower)
-                                (safe-div umin vmax wmax :upper))]
-               (when-let [wi (if (and wi dw) (-intersection wi dw) wi)]
-                 (when-let [ui (if (and ui du) (-intersection ui du) ui)]
-                   (when-let [vi (if (and vi dv) (-intersection vi dv) vi)]
-                     (when (or (not (every? singleton-dom? [wi ui vi]))
-                               (core/= (core/* ui vi) wi))
-                       ((composeg*
-                          (process-dom w wi dw)
-                          (process-dom u ui du)
-                          (process-dom v vi dv)) s)))))))
-           IEntailed
-           (-entailed? [_]
-             (and (singleton-dom? du)
-                  (singleton-dom? dv)
-                  (singleton-dom? dw)
-                  (= (core/* du dv) dw)))
-           IRunnable
-           (-runnable? [_]
-             (cond
-               du (or dv dw)
-               dv (or du dw)
-               dw (or du dv)
-               :else false)))))
-     IConstraintOp
-     (-rator [_] `*)
-     (-rands [_] [u v w])
-     IConstraintWatchedStores
-     (-watched-stores [this]
-       #{::l/subst ::l/fd}))))
+  (reify
+    IEnforceableConstraint
+    IConstraintStep
+    (-step [this s]
+      (let-dom s [u du v dv w dw]
+        (reify
+          clojure.lang.IFn
+          (invoke [_ s]
+            (let [bu (when du [(-lb du) (-ub du)])
+                  bv (when dv [(-lb dv) (-ub dv)])
+                  bw (when dw [(-lb dw) (-ub dw)])
+                  wb (when (and bu bv) (apply mul-bounds (concat bu bv)))
+                  ub (when (and bw bv) (apply div-bounds (concat bw bv)))
+                  vb (when (and bw bu) (apply div-bounds (concat bw bu)))]
+              (when-not (or (and bw bv (nil? ub)) (and bw bu (nil? vb)))
+                (let [wi (narrow dw wb)
+                      ui (narrow du (when-not (= ub ::any) ub))
+                      vi (narrow dv (when-not (= vb ::any) vb))]
+                  (when-not (some #{::empty} [wi ui vi])
+                    (when (or (not (every? singleton-dom? [wi ui vi]))
+                              (core/= (*' ui vi) wi))
+                      ((composeg*
+                        (if wi (process-dom w wi dw) identity)
+                        (if ui (process-dom u ui du) identity)
+                        (if vi (process-dom v vi dv) identity)) s)))))))
+          IEntailed
+          (-entailed? [_]
+            (and (singleton-dom? du)
+                 (singleton-dom? dv)
+                 (singleton-dom? dw)
+                 (= (*' du dv) dw)))
+          IRunnable
+          (-runnable? [_]
+            (cond
+              du (or dv dw)
+              dv (or du dw)
+              dw (or du dv)
+              :else false)))))
+    IConstraintOp
+    (-rator [_] `*)
+    (-rands [_] [u v w])
+    IConstraintWatchedStores
+    (-watched-stores [this]
+      #{::l/subst ::l/fd})))
 
 (defn *
   "A finite domain constraint for multiplication and
