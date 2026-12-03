@@ -4992,6 +4992,26 @@
   ;; labeling stays the default
   (is (= (run* [q] (fd/in q (fd/interval 1 3))) '(1 2 3))))
 
+;; Two FD vars unified down to one value keep that value as their domain, a
+;; plain integer. A later unification that merges a third var's domain into it
+;; used to throw: integers had no IMergeDomains.
+(deftest test-fd-merge-into-singleton-domain
+  (is (= (run* [q] (fresh [x y z]
+                     (fd/in x (fd/interval 0 5)) (fd/in y (fd/interval 5 10))
+                     (fd/in z (fd/interval 0 10))
+                     (== x y) (== z x) (== q [x y z])))
+         '([5 5 5])))
+  (is (= (run* [q] (fresh [x y z]
+                     (fd/in x (fd/interval 0 5)) (fd/in y (fd/interval 5 10))
+                     (fd/in z (fd/interval 6 10))
+                     (== x y) (== z x) (== q [x y z])))
+         ()))
+  (is (= (run* [q] (fresh [x y z]
+                     (fd/in x (fd/interval 0 5)) (fd/in y (fd/interval 5 10))
+                     (fd/in z (fd/domain 1 5 9))
+                     (== x y) (== z y) (== q [x y z])))
+         '([5 5 5]))))
+
 ;; -----------------------------------------------------------------------------
 ;; Disequality fixes found by running faster-miniKanren's tests
 

@@ -218,7 +218,12 @@
 
      IIntervals
      (~'-intervals [this#]
-       (list this#))))
+       (list this#))
+
+     ;; two vars unified down to one value keep it as their domain
+     IMergeDomains
+     (~'-merge-doms [this# that#]
+       (~'-intersection this# that#))))
 
 (extend-to-fd java.lang.Byte)
 (extend-to-fd java.lang.Short)
